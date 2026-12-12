@@ -27,6 +27,7 @@ For example:
 - PBS plus ``mpiexec``: see ``Polaris``, ``Aurora``.
 - PBS plus ``aprun``: see ``BlueWatersXE``, ``BlueWatersXK``, ``Theta``.
 - LSF plus ``jsrun`` or ``lrun``: see ``Summit``, ``Lassen``.
+- Flux plus ``flux run``: see ``Eldorado``.
 
 If the header and launcher behavior are shared by several machines, consider
 deriving from the existing intermediate class, such as ``NerscMachine`` or
@@ -112,6 +113,7 @@ Default launcher handling is limited:
 - ``aprun`` adds ``-n <processes>`` and, for threaded jobs, ``-d <threads>``.
 - ``runjob`` adds Blue Gene style ``--np``, ``-p``, ``$LOCARGS``, and ``--envs``.
 - ``ibrun`` adds ``-n <processes> -o 0``.
+- ``flux run`` adds ``-N <nodes> -n <processes>``.
 - ``srun``, ``jsrun``, and ``lrun`` intentionally add nothing by default.
 
 For launchers that need machine-specific options, override ``post_process_job``
@@ -143,9 +145,18 @@ The positional arguments are:
 - ``app_launcher``: command used in ``Job.run_command``.
 - ``sub_launcher``: command used by ``sub_command`` and submission file names.
 - ``queue_querier``: queue-status command/parser. Supported values include
-  ``qstat``, ``qstata``, ``squeue``, ``sacct``, ``llq``, ``bjobs``, and ``test_query``.
-- ``job_remover``: cancellation command. Existing support includes ``qdel`` and
-  ``scancel``; add support if the scheduler needs another remover.
+  ``qstat``, ``qstata``, ``squeue``, ``sacct``, ``llq``, ``bjobs``, ``flux jobs``,
+  and ``test_query``.
+- ``job_remover``: cancellation command. Existing support includes ``qdel``,
+  ``scancel``, and ``flux cancel``; add support if the scheduler needs another remover.
+
+Machines using the Flux scheduler are registered with
+``'flux run', 'flux', 'flux jobs', 'flux cancel'``. The ``flux`` submission
+launcher is invoked as ``flux batch`` and names submission files
+``<job>.flux.in``. Flux job ids printed by ``flux batch`` (e.g. ``ƒ2Xb3cPZsW``)
+are converted to integers, and the queue is monitored with
+``flux jobs -n -o "{id.dec} {state}"``. Use ``#FLUX:`` directives in
+``write_job_header`` and ``job.flux_walltime()`` for the time limit.
 
 ``cores_per_node`` is computed as ``procs_per_node * cores_per_proc``. Use the
 actual socket/package layout when it matters for binding or

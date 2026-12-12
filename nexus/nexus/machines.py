@@ -888,6 +888,18 @@ class Job(NexusCore):
     #end def lsf_walltime
 
 
+    def flux_walltime(self):
+        # Flux Standard Duration, e.g. 90m or 5430s
+        t = int(self.total_seconds())
+        if t%60==0:
+            walltime = f'{t//60}m'
+        else:
+            walltime = f'{t}s'
+        #end if
+        return walltime
+    #end def flux_walltime
+
+
     def normalize_time(self):
         t = self.total_seconds()
         d = int(t/(24*3600))
@@ -959,6 +971,10 @@ class Job(NexusCore):
         m = self.get_machine()
         if m.app_launcher=='srun':
             msg = f'splitting jobs by nodes is not currently supported on machine "{m.name}" (SLURM)'
+            raise NotImplementedError(msg)
+        #end if
+        if m.app_launcher=='flux run':
+            msg = f'splitting jobs by nodes is not currently supported on machine "{m.name}" (Flux)'
             raise NotImplementedError(msg)
         #end if
         job1 = self.clone()
@@ -1722,6 +1738,14 @@ class Supercomputer(Machine):
                                  USUSP = 'suspended',
                                  SSUSP = 'suspended',
                                  )
+        elif self.queue_querier=='flux jobs':
+            self.job_states=dict(DEPEND   = 'waiting',
+                                 PRIORITY = 'waiting',
+                                 SCHED    = 'waiting',
+                                 RUN      = 'running',
+                                 CLEANUP  = 'exiting',
+                                 INACTIVE = 'complete',
+                                 )
         elif self.queue_querier=='test_query':
             pass
         else:
@@ -1882,6 +1906,11 @@ class Supercomputer(Machine):
             pass # Summit class takes care of this in post_process_job
         elif launcher=='lrun': # Lassen
             pass # Lassen class takes care of this in post_process_job
+        elif launcher=='flux run':
+            job.run_options.add(
+                N = f'-N {job.nodes}',
+                n = f'-n {job.processes}',
+                )
         else:
             msg = launcher+' is not yet implemented as an application launcher'
             raise NotImplementedError(msg)
@@ -2076,6 +2105,31 @@ class Supercomputer(Machine):
                     #end if
                 #end if
             #end for
+        elif self.queue_querier=='flux jobs':
+            if out is None:
+                if isinstance(self.user,bool) and self.user==False:
+                    extra = ' -A'
+                elif self.user is not None:
+                    extra = f' -u {self.user}'
+                else:
+                    extra = ''  # defaults to current user
+                #end if
+                out,err,rc = execute('flux jobs -n -o "{id.dec} {state}"'+extra)
+            #end if
+            lines = out.splitlines()
+            for line in lines:
+                tokens=line.split()
+                if len(tokens)==2 and tokens[0].isdigit():
+                    pid = int(tokens[0])
+                    status = tokens[1]
+                    if status in self.job_states:
+                        self.system_queue[pid] = self.job_states[status]
+                    else:
+                        msg = 'job state '+status+' is unrecognized'
+                        raise RuntimeError(msg)
+                    #end if
+                #end if
+            #end for
         elif self.queue_querier=='test_query': # for testing
             # pretend that all jobs have finished
             for pid in self.processes.keys():
@@ -2170,7 +2224,12 @@ class Supercomputer(Machine):
 
 
     def sub_command(self,job):
-        return self.sub_launcher+job.sub_options.write()+' '+job.subfile
+        if self.sub_launcher=='flux':
+            launcher = 'flux batch'
+        else:
+            launcher = self.sub_launcher
+        #end if
+        return launcher+job.sub_options.write()+' '+job.subfile
     #end def sub_command
 
 
@@ -2179,6 +2238,8 @@ class Supercomputer(Machine):
             command = 'qdel '+str(job.system_id)
         elif self.job_remover=='scancel':
             command = 'scancel '+str(job.system_id)
+        elif self.job_remover=='flux cancel':
+            command = 'flux cancel '+str(job.system_id)
         else:
             msg = 'ability to remove job using '+self.job_remover+' has not yet been implemented'
             raise NotImplementedError(msg)
@@ -2424,6 +2485,13 @@ class Supercomputer(Machine):
                     #end if
                 #end if
             #end for
+        elif self.sub_launcher=='flux':
+            for line in lines:
+                pid = self.flux_jobid_to_int(line.strip())
+                if pid is not None:
+                    break
+                #end if
+            #end for
         else:  # most other machines follow the pattern below
             for line in lines:
                 ls = line.strip()
@@ -2447,6 +2515,38 @@ class Supercomputer(Machine):
         #end if
         return pid
     #end def read_process_id
+
+
+    @staticmethod
+    def flux_jobid_to_int(jobid):
+        """
+        Convert a Flux job id to an integer.
+
+        ``flux batch`` prints job ids in F58 form (e.g. ``ƒ2Xb3cPZsW``,
+        or ``f2Xb3cPZsW`` in non-UTF-8 locales), see Flux RFC 19.
+        Decimal ids are also accepted.  Returns ``None`` if ``jobid``
+        is not a valid id.
+        """
+        if jobid.isdigit():
+            return int(jobid)
+        #end if
+        if len(jobid)<2 or jobid[0] not in ('ƒ','f'):
+            return None
+        #end if
+        alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+        pid = 0
+        for c in jobid[1:]:
+            i = alphabet.find(c)
+            if i<0:
+                return None
+            #end if
+            pid = 58*pid+i
+        #end for
+        if pid>=2**64:
+            return None
+        #end if
+        return pid
+    #end def flux_jobid_to_int
 
 #end class Supercomputer
 
@@ -4988,6 +5088,35 @@ cd $SLURM_SUBMIT_DIR
 #end class Ruby
 
 
+# El Dorado at SNL (Flux scheduler, 4 AMD MI300A APUs per node)
+class Eldorado(Supercomputer):
+    name = 'eldorado'
+    requires_account = False
+    batch_capable    = True
+
+    def post_process_job(self,job):
+        # exclusive node access, binding is handled by the mpibind plugin
+        job.run_options.add(x='-x')
+    #end def post_process_job
+
+    def write_job_header(self,job):
+        c='#!/bin/bash\n'
+        c+=f'#FLUX: --job-name={job.name}\n'
+        c+=f'#FLUX: -N {job.nodes}\n'
+        c+=f'#FLUX: -t {job.flux_walltime()}\n'
+        if job.queue is not None:
+            c+=f'#FLUX: -q {job.queue}\n'
+        #end if
+        if job.account is not None:
+            c+=f'#FLUX: --bank={job.account}\n'
+        #end if
+        c+=f'#FLUX: --output={job.outfile}\n'
+        c+=f'#FLUX: --error={job.errfile}\n'
+        return c
+    #end def write_job_header
+#end class Eldorado
+
+
 
 
 
@@ -5047,6 +5176,7 @@ Baseline(      128,   2,    64,  512,  100,   'srun',   'sbatch',  'squeue', 'sc
 Besms(         166,   2,    96,  768, 1000,   'srun',   'sbatch',  'squeue', 'scancel')
 Frontier(     9856,   4,    14,   64, 1000,   'srun',   'sbatch',  'squeue', 'scancel')
 Aurora(      10624,   2,   102,  512, 1000,'mpiexec',     'qsub',   'qstat',    'qdel')
+Eldorado(      384,   4,    24,  512,  100,'flux run',   'flux','flux jobs','flux cancel')
 
 #machine accessor functions
 get_machine_name = Machine.get_hostname

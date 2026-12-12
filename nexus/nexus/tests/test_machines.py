@@ -11,6 +11,7 @@ from ..machines import (
     Job,
     Machine,
     Options,
+    Eldorado,
     Supercomputer,
     Theta,
     Workstation,
@@ -745,6 +746,97 @@ aprun -e OMP_NUM_THREADS=8 -d 8 -cc depth -j 1 -n 16 -N 8 echo run'''
 #end def test_supercomputer_scheduling
 
 
+@isolate_nexus_core
+def test_flux_scheduling(tmp_path):
+    # create flux supercomputer for testing
+    class EldoradoFlux(Eldorado):
+        name = 'eldorado_flux'
+    #end class EldoradoFlux
+
+    sc = EldoradoFlux(16,4,24,512,10,'flux run','flux','flux jobs','flux cancel')
+
+    # test flux job id conversion (reference values from Flux RFC 19)
+    f2i = Supercomputer.flux_jobid_to_int
+    assert(f2i('ƒ1')==0)
+    assert(f2i('fz')==57)
+    assert(f2i('ƒ21')==58)
+    assert(f2i('ƒjpXCZedGfVQ')==2**64-1)
+    assert(f2i('12345')==12345)
+    assert(f2i('ƒ0') is None)
+    assert(f2i('flux') is None)
+    assert(f2i('ƒ') is None)
+    assert(f2i('') is None)
+
+    # test reading the job id from flux batch output
+    assert(sc.read_process_id('ƒ21\n')==58)
+    assert(sc.read_process_id('f21\n')==58)
+
+    # test walltime format
+    j = job(machine=sc.name,nodes=2,processes_per_node=4,threads=21,days=2)
+    assert(j.flux_walltime()=='2880m')
+    j = job(machine=sc.name,nodes=2,minutes=1,seconds=30)
+    assert(j.flux_walltime()=='90s')
+
+    # test process_job() and process_job_options()
+    j = job(machine=sc.name,nodes=17,processes_per_node=4,threads=21,days=2)
+    assert(j.processes==68)
+    refro = obj(
+        N = '-N 17',
+        n = '-n 68',
+        x = '-x',
+        )
+    assert(object_eq(to_obj(j.run_options),refro))
+
+    # test write_job() and sub_command()
+    init_job(j,identifier='lno_qmc',directory=tmp_path)
+    ref_wj = '''#!/bin/bash
+#FLUX: --job-name=lno_qmc
+#FLUX: -N 17
+#FLUX: -t 2880m
+#FLUX: --output=lno_qmc.out
+#FLUX: --error=lno_qmc.err
+
+export OMP_NUM_THREADS=21
+flux run -N 17 -n 68 -x echo run'''
+    wj = sc.write_job(j)
+    assert(wj.strip()==ref_wj)
+    assert(j.subfile=='lno_qmc.flux.in')
+    assert(sc.sub_command(j)=='flux batch lno_qmc.flux.in')
+
+    # test query_queue()
+    jobs = obj()
+    for pid in (101,102,103,104):
+        jq = job(machine=sc.name,nodes=1)
+        jq.set_id()
+        jq.status = jq.states.running
+        sc.running.add(jq.internal_id)
+        sc.processes[pid] = obj(job=jq)
+        jobs[pid] = jq
+    #end for
+    out = '''101 SCHED
+102 RUN
+103 INACTIVE
+'''
+    sq = sc.query_queue(out=out)
+    assert(sq[101]=='waiting')
+    assert(sq[102]=='running')
+    assert(sq[103]=='complete')
+    assert(not jobs[101].finished)
+    assert(not jobs[102].finished)
+    assert(jobs[103].finished) # INACTIVE
+    assert(jobs[104].finished) # missing from queue
+    assert(set(sc.processes.keys())=={101,102})
+
+    with pytest.raises(RuntimeError):
+        sc.query_queue(out='105 BOGUS\n')
+    #end with
+
+    # remove test machine
+    del Machine.machines["eldorado_flux"]
+    assert(not Machine.exists("eldorado_flux"))
+#end def test_flux_scheduling
+
+
 def select_random(d):
     return d[randint(0,len(d)-1)]
 
@@ -1268,6 +1360,12 @@ def test_job_run_command():
         ('frontier'       , 'n2_t2'         ) : 'srun -N 2 -c 2 --cpu-bind=threads -n 56 --threads-per-core=1 test.x',
         ('frontier'       , 'n2_t2_e'       ) : 'srun -N 2 -c 2 --cpu-bind=threads -n 56 --threads-per-core=1 test.x',
         ('frontier'       , 'n2_t2_p2'      ) : 'srun -N 2 -c 2 --cpu-bind=threads -n 4 --threads-per-core=1 test.x',
+        ('eldorado'       , 'n1'            ) : 'flux run -N 1 -n 96 -x test.x',
+        ('eldorado'       , 'n1_p1'         ) : 'flux run -N 1 -n 1 -x test.x',
+        ('eldorado'       , 'n2'            ) : 'flux run -N 2 -n 192 -x test.x',
+        ('eldorado'       , 'n2_t2'         ) : 'flux run -N 2 -n 96 -x test.x',
+        ('eldorado'       , 'n2_t2_e'       ) : 'flux run -N 2 -n 96 -x test.x',
+        ('eldorado'       , 'n2_t2_p2'      ) : 'flux run -N 2 -n 4 -x test.x',
         ('aurora'         , 'n1'            ) : 'mpiexec --cpu-bind depth --depth=1 -n 102 --ppn 102 --env OMP_NUM_THREADS=1 --env OMP_PLACES=cores test.x',
         ('aurora'         , 'n1_p1'         ) : 'mpiexec --cpu-bind depth --depth=1 -n 1 --ppn 1 --env OMP_NUM_THREADS=1 --env OMP_PLACES=cores test.x',
         ('aurora'         , 'n2'            ) : 'mpiexec --cpu-bind depth --depth=1 -n 204 --ppn 102 --env OMP_NUM_THREADS=1 --env OMP_PLACES=cores test.x',
@@ -1353,6 +1451,9 @@ def test_job_run_command():
     for name in sorted(supercomputers.keys()):
         m = supercomputers[name]
         if m.app_launcher=='srun': # no slurm support yet
+            continue
+        #end if
+        if m.app_launcher=='flux run': # no flux support yet
             continue
         #end if
         if name=='summit': # no summit support
@@ -2150,6 +2251,16 @@ srun test.x''',
 export ENV_VAR=1
 export OMP_NUM_THREADS=1
 srun -N 2 -c 1 --cpu-bind=threads -n 112 --threads-per-core=1 test.x''',
+        eldorado = '''#!/bin/bash
+#FLUX: --job-name=jobname
+#FLUX: -N 2
+#FLUX: -t 390m
+#FLUX: --output=test.out
+#FLUX: --error=test.err
+
+export ENV_VAR=1
+export OMP_NUM_THREADS=1
+flux run -N 2 -n 192 -x test.x''',
         aurora = '''#!/bin/sh
 #PBS -l select=2
 #PBS -l place=scatter
